@@ -284,14 +284,17 @@ if __name__ == "__main__":
     print("BENCHMARK COMPARISON: HOUSE BOT vs APEX BOT")
     print("=" * 60)
 
-    seeds = [42, 101, 777, 999, 1234, 5555, 8888]
+    seeds = [42, 101, 777, 999, 1234, 5555, 8888, 4321, 9999, 2026]
 
-    print("\n--- Running Championship ApexBot across 7 distinct 24h market paths ---")
+    print("\n--- Running Championship ApexBot across 10 distinct 24h market paths ---")
     apex_results = []
+    qual_cnt = 0
     for s in seeds:
         res = run_evaluation(lambda: apex_mod.ApexBot(), seed=s)
         apex_results.append(res)
+        if res['qualified']: qual_cnt += 1
         print(f"Seed {s:<5}: Volume=${res['volume']:<8.2f} EndingCash=${res['endingCash']:<7.4f} Qualified={str(res['qualified']):<5} CashCrossing=${res['cashAtCrossing']:<7.4f} Cycles={res['completedCycles']:<3} Flat={res['isFlat']}")
+    print(f"\nApexBot Qualification Summary: {qual_cnt}/{len(seeds)} qualified ({qual_cnt/len(seeds)*100:.1f}%)")
 
     print("\n--- Running HouseBot v1 on same paths ---")
     for s in seeds:
