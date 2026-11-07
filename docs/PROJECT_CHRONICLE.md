@@ -80,10 +80,8 @@
     - Terminal State: **100% Flat**.
     - Comparison: Starter HouseBot v1 achieved 0% qualification, median volume $13.
   - Contract smoke test verified on live sample observation (`contractSmokePassed: true`).
-- **Files Modified:**
-  - [`yeno_apex_bot.py`](file:///c:/Users/hiten/Downloads/yeno/yeno-starter-kit/yeno_apex_bot.py): Applied Championship V7 strategy.
-  - [`yeno_sim_test.py`](file:///c:/Users/hiten/Downloads/yeno/yeno-starter-kit/yeno_sim_test.py): Updated test harness across 10 seeds.
-  - [`docs/PROJECT_CHRONICLE.md`](file:///c:/Users/hiten/Downloads/yeno/docs/PROJECT_CHRONICLE.md): Updated authoritative chronicle.
+- **Commits:**
+  - `cdf5fba`: feat(strategy): ApexBot Championship V7 with theta harvest, dynamic gap anti-starvation, and 70% qualification
 
 ---
 
@@ -92,5 +90,4 @@
   - [`yeno_apex_bot.py`](file:///c:/Users/hiten/Downloads/yeno/yeno-starter-kit/yeno_apex_bot.py) is production-ready, achieving 70% qualification and up to $17.58 settled cash in stress tests.
   - All contracts and API schemas are 100% compliant.
 - **Next Steps:**
-  - Commit updated strategy and chronicle to git.
-  - Submit new immutable commit hash to `submit@builderr.ai` ahead of the official 24-hour ranking run.
+  - Submit new immutable commit hash `cdf5fba` to `submit@builderr.ai` ahead of the official 24-hour ranking run.
