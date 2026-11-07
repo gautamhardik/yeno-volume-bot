@@ -82,12 +82,15 @@
   - Contract smoke test verified on live sample observation (`contractSmokePassed: true`).
 - **Commits:**
   - `cdf5fba`: feat(strategy): ApexBot Championship V7 with theta harvest, dynamic gap anti-starvation, and 70% qualification
+  - `dce22bf`: docs: record commit hash cdf5fba in project chronicle
+  - Pushed cleanly to remote: `https://github.com/gautamhardik/yeno-volume-bot.git` (commit `dce22bfda87b3c7022a0af8d43f8f1b593306b71`)
 
 ---
 
 ## Current State & Next Steps
 - **Current State:**
   - [`yeno_apex_bot.py`](file:///c:/Users/hiten/Downloads/yeno/yeno-starter-kit/yeno_apex_bot.py) is production-ready, achieving 70% qualification and up to $17.58 settled cash in stress tests.
+  - Changes pushed to GitHub remote `origin/main` (`dce22bf`).
   - All contracts and API schemas are 100% compliant.
 - **Next Steps:**
-  - Submit new immutable commit hash `cdf5fba` to `submit@builderr.ai` ahead of the official 24-hour ranking run.
+  - Send submission email to `submit@builderr.ai` with commit hash `dce22bfda87b3c7022a0af8d43f8f1b593306b71`.
