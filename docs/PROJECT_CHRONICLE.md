@@ -141,8 +141,8 @@
 
 ---
 
-## Strategy Rewrite (uncommitted working copy): December 4, 2026
-- **Intent:** Fix the audit defects and replace the strategy with one that can keep cash while producing volume. Not committed, not pushed, not submitted.
+## Strategy Rewrite (commit `f7edec8`): December 4, 2026
+- **Intent:** Fix the audit defects and replace the strategy with one that can keep cash while producing volume. Committed as `f7edec820efd3f02487989abddd18fe7ca1f8157` on `main` and pushed to `origin/main` at the user's request (a normal commit on top of `49d46c9`; the earlier commit is unchanged). Not yet sent to Builderr.
 - **Files changed:** `~ yeno_apex_bot.py` (rewritten), `~ yeno_competition_starter_bot.py` (now reuses the bot's HTTP handler), `~ yeno_sim_test.py` (rewritten), `+ yeno_edge_case_test.py`.
 - **Simulator (`yeno_sim_test.py`), own work:** driftless BTC (7 USD per sqrt-second, varied per market), book priced with the same volatility, so the default has no trading edge. One edge mechanism is modelled: `book_lag_s` prices the book off an older BTC value. Also: 250 ms latency, minimum order size, partial exits, one-sided books near certainty, settlement of unsold positions, stop at the first clean crossing, missing-reference markets, call-rate and spread variants. The earlier trend generator is kept as `legacy_trend=True` and labelled optimistic.
 - **Calibration against published numbers (16 seeds, 1c spread; source: session runs of `calib2.py`):**
@@ -160,7 +160,7 @@
   - Exits: bid >= 0.99; bid caught up to fair value (within 2c); 6 s maximum hold; 10c per share stop; no usable reference; always at <= 18 s to close.
   - Sizing: up to $4.98 fee-inclusive, limited by cash, ask depth and bid depth; minimum lot must be affordable one tick above the ask.
   - No entries without a usable reference (absent, null, provisional, older than 1.5 s, or future-stamped target).
-- **Audit defects 1-6:** all fixed in the working copy; verified by `yeno_edge_case_test.py` (29 named cases + 20,000 randomised requests: no exception, no invalid decision, no BUY above $5) and by the HTTP test (null target returns 200 HOLD; latency median 2.1 ms, max 31 ms over 300 calls on an idle machine). `yeno-smoke-test.py`: `contractSmokePassed: true`. Defect 7 (GitHub default branch `master` at `96071b7`) is not fixed; it needs a change on GitHub.
+- **Audit defects 1-6:** all fixed; verified by `yeno_edge_case_test.py` (29 named cases + 20,000 randomised requests: no exception, no invalid decision, no BUY above $5) and by the HTTP test (null target returns 200 HOLD; latency median 2.1 ms, max 31 ms over 300 calls on an idle machine). `yeno-smoke-test.py`: `contractSmokePassed: true`. Defect 7 (GitHub default branch `master` at `96071b7`) is not fixed; it needs a change on GitHub.
 - **Results Ledger (source: `python yeno_sim_test.py --seeds 16`, spread 1-3c, last 130 s of each market simulated; "x-cash" = median cash at crossing):**
   | Scenario | New working copy | Build `49d46c9` |
   |---|---|---|
@@ -192,12 +192,13 @@
 
 ## Current State & Next Steps
 - **Current State:**
-  - Pushed and possibly submitted build: `49d46c9` on `origin/main`. Audit estimate for it: does not qualify (see Pre-result Audit).
-  - Working copy: rewritten `yeno_apex_bot.py`, `yeno_sim_test.py`, `yeno_competition_starter_bot.py` and new `yeno_edge_case_test.py`. Uncommitted. Edge-case, HTTP and smoke tests pass.
+  - Build mailed to Builderr (per the user, 2026-12-04): `49d46c9`. No feedback received yet. Audit estimate for it: does not qualify (see Pre-result Audit).
+  - Revised build: `f7edec820efd3f02487989abddd18fe7ca1f8157` on `origin/main` (bot code; a later docs-only commit records this hash). Edge-case, HTTP and smoke tests pass.
+  - Decision: the mailed commit was not rewritten or force-pushed. A hash cannot be reused for new code, and removing the mailed commit could make the entry unscoreable.
   - Published deadline (Nov 30) has passed. Whether Builderr accepts a revised commit is unknown. `[UNVERIFIED]`
   - `docs/PROJECT_CHRONICLE.md` one level above the repository is the working chronicle; `yeno-starter-kit/docs/PROJECT_CHRONICLE.md` is a synced copy for the repository.
 - **Next Steps:**
   1. Ask Builderr which commit is on file for this entry and whether a revised commit is still accepted.
-  2. If yes: commit and push the working copy, then send the new immutable commit hash to `submit@builderr.ai`.
+  2. Reply to the submission email asking Builderr to evaluate `f7edec820efd3f02487989abddd18fe7ca1f8157` instead of `49d46c9`, if revisions are accepted.
   3. On GitHub, make `main` the default branch (currently `master` at `96071b7`).
   4. If Builderr shares any replay rows, measure the real lag between book and BTC reference; that single number decides whether this strategy can qualify.
