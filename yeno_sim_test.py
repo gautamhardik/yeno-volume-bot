@@ -1,24 +1,65 @@
 #!/usr/bin/env python3
-"""Market simulator and stress-test benchmark for YeNo Volume Bot Challenge.
+"""Local market simulator for the YeNo x Builderr Volume Bot Challenge.
 
-Models the exact evaluator contract:
-- $10 initial cash
-- $5 max fee-inclusive BUY
-- $1000 volume target
-- 24-hour evaluation window (288 5-minute markets)
-- 250ms latency (order fills against later book update)
-- Dynamic crypto taker fees: 0.07 * shares * price * (1 - price)
-- YeNo fee: 1% on gross
-- Displayed depth, minOrderSize, spread, partial fills, 15s entry freeze
-- Only fully closed cycles count towards volume
-- Adverse slippage stress testing
+This is a development aid, not the official evaluator. It follows the published
+contract where the contract is explicit:
+
+- $10 starting cash, $5 fee-inclusive BUY ceiling, $1,000 completed-cycle target
+- 288 five-minute markets (24 hours), one position or pending BUY at a time
+- 250 ms latency: an order fills against a later book for its own outcome
+- fees per side: 0.07 * shares * price * (1 - price) plus 1% of gross notional
+- a BUY below minOrderSize is rejected; new entries are blocked in the final 15 s
+- only fully closed cycles add volume; a position left to settlement adds none
+- the run stops at the first completed cycle that reaches the target while flat
+
+Everything else is an assumption, stated here so results can be judged:
+
+- BTC is a driftless random walk (default 7 USD per sqrt-second, about 49%
+  annualised at 80k, varied per market). The book is priced with the same
+  volatility, so by default there is NO trading edge: a bot only pays fees and
+  spread. `book_lag_s` prices the book off an older BTC value, which is the one
+  edge mechanism modelled. `legacy_trend=True` restores the earlier generator
+  (constant per-market drift with a book that ignores it); it is optimistic and
+  kept only for comparison.
+- Spread is 1-3 cents by default, depth 15-60 shares at the top level, prices on
+  a 1-cent grid from 0.01 to 0.99 with one-sided books near certainty.
+- Only the last `window_s` seconds of each market are simulated.
 """
 
 from __future__ import annotations
 
+import argparse
+import importlib
 import math
 import random
-from typing import Any, Callable
+import statistics
+import sys
+from dataclasses import dataclass
+from multiprocessing import Pool
+from typing import Any
+
+GRID_S = 0.1
+STARTING_CASH = 10.0
+TARGET_VOLUME = 1000.0
+MAX_BUY_CASH = 5.0
+LATENCY_S = 0.25
+ENTRY_BLOCK_S = 15.0
+
+
+@dataclass(frozen=True)
+class SimConfig:
+    num_markets: int = 288
+    vol_usd_per_sqrt_s: float = 7.0
+    vol_dispersion: float = 0.25
+    book_lag_s: float = 0.0
+    legacy_trend: bool = False
+    p_missing_reference: float = 0.0
+    missing_as: str = "null_reference"  # or "null_target"
+    call_interval_scale: float = 1.0
+    extra_spread_cents: float = 0.0
+    spread_lo_cents: float = 1.0
+    spread_hi_cents: float = 3.0
+    window_s: float = 130.0
 
 
 def calc_fees(fills: list[tuple[float, float]]) -> float:
@@ -27,277 +68,302 @@ def calc_fees(fills: list[tuple[float, float]]) -> float:
     return round(protocol + 1e-12, 5) + round(gross * 0.01 + 1e-12, 5)
 
 
-class MarketSimulator:
-    def __init__(
-        self,
-        seed: int = 42,
-        adverse_spread_cents: float = 0.0,
-        num_markets: int = 288,
-    ) -> None:
-        self.rng = random.Random(seed)
-        self.adverse_spread_cents = adverse_spread_cents
-        self.num_markets = num_markets
+def _phi(z: float) -> float:
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
-    def generate_market(self, market_index: int) -> list[dict[str, Any]]:
-        """Simulate a 5-minute market with sequential observations from 120s down to 5s."""
-        base_btc = 80000.0 + self.rng.gauss(0, 1500.0)
-        opening_target = base_btc + self.rng.gauss(0, 40.0)
 
-        # Drift regime for this 5-minute window
-        trend = self.rng.choice([-1.0, 1.0]) * self.rng.uniform(1.0, 4.0)
-        is_choppy = self.rng.random() < 0.25
+def generate_market(rng: random.Random, cfg: SimConfig, index: int) -> tuple[list[dict[str, Any]], bool]:
+    """Return the observations for one market and whether YES wins at settlement."""
+    target = 80000.0 + rng.gauss(0, 1500.0)
+    steps = int(round(cfg.window_s / GRID_S))
+    path = [0.0] * (steps + 1)
 
-        observations: list[dict[str, Any]] = []
-        current_btc = opening_target + self.rng.gauss(0, 25.0)
+    if cfg.legacy_trend:
+        trend = rng.choice([-1.0, 1.0]) * rng.uniform(1.0, 4.0) * 1.5
+        choppy = rng.random() < 0.25
+        step_sd = (11.4 if choppy else 7.6) * math.sqrt(GRID_S)
+        drift = 0.0 if choppy else trend * GRID_S
+        price_vol = 75.0 / math.sqrt(300.0)
+        btc = target + rng.gauss(0, 25.0)
+    else:
+        market_vol = cfg.vol_usd_per_sqrt_s * math.exp(rng.gauss(0, cfg.vol_dispersion))
+        step_sd = market_vol * math.sqrt(GRID_S)
+        drift = 0.0
+        price_vol = market_vol
+        btc = target + rng.gauss(0, market_vol * math.sqrt(max(300.0 - cfg.window_s, 1.0)))
 
-        market_id = f"mkt-{market_index:03d}"
-        base_time = 1789880000.0 + market_index * 300.0
+    path[0] = btc
+    for i in range(1, steps + 1):
+        btc += drift + rng.gauss(0, step_sd)
+        path[i] = btc
 
-        # Observations every 1.0 to 1.5 seconds from 120s down to 5s
-        t = 120.0
-        while t >= 5.0:
-            dt = self.rng.uniform(0.8, 1.4)
-            t -= dt
-            if t < 5.0:
-                break
+    missing = rng.random() < cfg.p_missing_reference
+    lag_steps = int(round(cfg.book_lag_s / GRID_S))
+    base_time = 1789880000.0 + index * 300.0
+    market_id = f"mkt-{index:03d}"
+    observations: list[dict[str, Any]] = []
 
-            now = base_time + (300.0 - t)
+    t = cfg.window_s
+    while True:
+        t -= rng.uniform(0.8, 1.4) * cfg.call_interval_scale
+        if t < 2.0:
+            break
+        i = min(steps, int(round((cfg.window_s - t) / GRID_S)))
+        now = base_time + (300.0 - t)
+        book_gap = path[max(0, i - lag_steps)] - target
+        prob_yes = _phi(book_gap / max(price_vol * math.sqrt(max(t, 1.0)), 0.5))
+        prob_yes = max(0.001, min(0.999, prob_yes))
+        spread = max(0.01, (rng.uniform(cfg.spread_lo_cents, cfg.spread_hi_cents) + cfg.extra_spread_cents) / 100.0)
 
-            # Update BTC with realistic 5-minute volatility (~$60-150 range)
-            if is_choppy:
-                current_btc += self.rng.gauss(0, 12.0)
+        # Prices live on a 1-cent grid from 0.01 to 0.99. Near certainty the book
+        # becomes one-sided: no asks above 0.99, no bids below 0.01.
+        books: dict[str, Any] = {}
+        for side, mid in (("YES", prob_yes), ("NO", 1.0 - prob_yes)):
+            bid = round(min(0.99, mid - spread / 2.0), 2)
+            ask = round(max(bid + 0.01, mid + spread / 2.0), 2)
+            depth = max(5, int(rng.uniform(15, 60)))
+            bids = [[p, d] for p, d in ((bid, depth), (round(bid - 0.01, 2), depth * 2)) if p >= 0.01]
+            asks = [[p, d] for p, d in ((ask, depth), (round(ask + 0.01, 2), depth * 2)) if p <= 0.99]
+            books[side] = {"bids": bids, "asks": asks, "minOrderSize": 5}
+
+        reference: dict[str, Any] | None = {
+            "btcMidUsd": round(path[i], 3),
+            "openingTargetUsd": round(target, 3),
+            "observedAt": round(now - rng.uniform(0.1, 0.4), 3),
+            "targetObservedAt": round(base_time, 3),
+            "targetProvisional": False,
+        }
+        if missing:
+            if cfg.missing_as == "null_target":
+                reference["openingTargetUsd"] = None  # type: ignore[index]
             else:
-                current_btc += trend * dt * 1.5 + self.rng.gauss(0, 8.0)
+                reference = None
 
-            gap = current_btc - opening_target
+        observations.append({
+            "schemaVersion": 1,
+            "timestamp": now,
+            "market": {"id": market_id, "secondsToClose": round(t, 2)},
+            "rules": {
+                "maximumBuyCashUsd": MAX_BUY_CASH,
+                "targetVolumeUsd": TARGET_VOLUME,
+                "evaluationWindowHours": 24,
+                "onePositionAtATime": True,
+                "buyFeesIncludedInMaximum": True,
+            },
+            "reference": reference,
+            "books": books,
+        })
 
-            # Implied volatility for BTC binary options (uncertainty shrinks as t -> 0)
-            sigma = 75.0 * math.sqrt(max(t, 1.0) / 300.0)
-            z = gap / max(sigma, 0.5)
-            prob_yes = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
-            prob_yes = max(0.01, min(0.99, prob_yes))
-            prob_no = 1.0 - prob_yes
-
-            # Build L2 books with spread and depth
-            spread = max(0.01, self.rng.uniform(0.01, 0.03) + self.adverse_spread_cents / 100.0)
-
-            # YES book
-            yes_mid = prob_yes
-            yes_bid_p = round(max(0.01, min(0.98, yes_mid - spread / 2.0)), 2)
-            yes_ask_p = round(max(yes_bid_p + 0.01, min(0.99, yes_mid + spread / 2.0)), 2)
-
-            # NO book
-            no_mid = prob_no
-            no_bid_p = round(max(0.01, min(0.98, no_mid - spread / 2.0)), 2)
-            no_ask_p = round(max(no_bid_p + 0.01, min(0.99, no_mid + spread / 2.0)), 2)
-
-            # Depth
-            yes_depth = max(5, int(self.rng.uniform(15, 60)))
-            no_depth = max(5, int(self.rng.uniform(15, 60)))
-
-            obs = {
-                "schemaVersion": 1,
-                "timestamp": now,
-                "market": {
-                    "id": market_id,
-                    "secondsToClose": round(t, 2),
-                },
-                "rules": {
-                    "maximumBuyCashUsd": 5.0,
-                    "targetVolumeUsd": 1000.0,
-                    "evaluationWindowHours": 24,
-                    "onePositionAtATime": True,
-                    "buyFeesIncludedInMaximum": True,
-                },
-                "reference": {
-                    "btcMidUsd": round(current_btc, 3),
-                    "openingTargetUsd": round(opening_target, 3),
-                    "observedAt": round(now - self.rng.uniform(0.1, 0.4), 3),
-                    "targetObservedAt": round(base_time, 3),
-                    "targetProvisional": False,
-                },
-                "books": {
-                    "YES": {
-                        "bids": [[yes_bid_p, yes_depth], [round(yes_bid_p - 0.01, 2), yes_depth * 2]],
-                        "asks": [[yes_ask_p, yes_depth], [round(yes_ask_p + 0.01, 2), yes_depth * 2]],
-                        "minOrderSize": 5,
-                    },
-                    "NO": {
-                        "bids": [[no_bid_p, no_depth], [round(no_bid_p - 0.01, 2), no_depth * 2]],
-                        "asks": [[no_ask_p, no_depth], [round(no_ask_p + 0.01, 2), no_depth * 2]],
-                        "minOrderSize": 5,
-                    },
-                },
-            }
-            observations.append(obs)
-
-        return observations
+    return observations, path[steps] >= target
 
 
-def run_evaluation(bot_factory: Callable[[], Any], seed: int = 42, adverse_spread_cents: float = 0.0) -> dict[str, Any]:
-    sim = MarketSimulator(seed=seed, adverse_spread_cents=adverse_spread_cents, num_markets=288)
-    bot = bot_factory()
+def run_evaluation(bot: Any, seed: int = 42, cfg: SimConfig | None = None) -> dict[str, Any]:
+    cfg = cfg or SimConfig()
+    rng = random.Random(seed)
 
-    cash = 10.0
+    cash = STARTING_CASH
     volume = 0.0
+    fees_paid = 0.0
     position: dict[str, Any] | None = None
-    completed_cycles = 0
-    peak_cash = 10.0
+    pending: dict[str, Any] | None = None
+    cycles = 0
+    settled_without_exit = 0
+    rejected_buys = 0
+    decision_errors = 0
+    peak = STARTING_CASH
     max_drawdown = 0.0
-    qualified_at_crossing = False
+    qualified = False
     cash_at_crossing = 0.0
-    crossing_market_idx = 0
+    crossing_market: int | None = None
 
-    pending_order: dict[str, Any] | None = None
-
-    for m_idx in range(sim.num_markets):
-        market_obs = sim.generate_market(m_idx)
-        for i, obs in enumerate(market_obs):
-            # Check if pending order can execute (250ms latency -> filled on next observation)
-            if pending_order is not None:
-                action = pending_order["action"]
-                if action == "BUY" and position is None:
-                    outcome = pending_order["outcome"]
-                    max_cash = min(pending_order["maxCashUsd"], cash, 5.0)
-                    asks = obs["books"].get(outcome, {}).get("asks", [])
-                    min_size = obs["books"].get(outcome, {}).get("minOrderSize", 5)
-
-                    # Execute BUY against asks
-                    remaining_cash = max_cash
+    for m_idx in range(cfg.num_markets):
+        observations, yes_wins = generate_market(rng, cfg, m_idx)
+        for obs in observations:
+            if pending is not None and obs["timestamp"] >= pending["at"] + LATENCY_S:
+                book = obs["books"][pending["outcome"]] if pending["action"] == "BUY" else obs["books"][position["outcome"]]  # type: ignore[index]
+                if pending["action"] == "BUY":
+                    budget = min(float(pending["maxCashUsd"]), cash, MAX_BUY_CASH)
                     fills: list[tuple[float, float]] = []
-                    for p, sz in asks:
-                        # rough fee factor for fee calculation inside maxCash
-                        k = p * (1.01 + 0.07 * (1.0 - p))
-                        max_sh = remaining_cash / k
-                        take_sh = min(max_sh, sz)
-                        if take_sh > 0:
-                            fills.append((p, take_sh))
-                            remaining_cash -= take_sh * k
-                        if remaining_cash < 0.1:
+                    for price, size in book["asks"]:
+                        unit = price * (1.01 + 0.07 * (1.0 - price))
+                        take = min(budget / unit, size)
+                        if take > 1e-9:
+                            fills.append((price, take))
+                            budget -= take * unit
+                        if budget < 0.01:
                             break
-
-                    total_shares = sum(s for _, s in fills)
-                    if total_shares >= min_size:
-                        buy_gross = sum(p * s for p, s in fills)
-                        buy_fees = calc_fees(fills)
-                        total_cost = buy_gross + buy_fees
-                        if total_cost <= cash + 1e-6:
-                            cash -= total_cost
-                            position = {
-                                "market_id": obs["market"]["id"],
-                                "outcome": outcome,
-                                "shares": round(total_shares, 4),
-                                "buy_gross_usd": round(buy_gross, 5),
-                                "buy_fees_usd": round(buy_fees, 5),
-                                "sell_gross_usd": 0.0,
-                                "sell_fees_usd": 0.0,
-                            }
-                elif action == "SELL" and position is not None:
-                    outcome = position["outcome"]
-                    shares_to_sell = position["shares"]
-                    bids = obs["books"].get(outcome, {}).get("bids", [])
-
-                    rem = shares_to_sell
+                    shares = sum(s for _, s in fills)
+                    gross = sum(p * s for p, s in fills)
+                    fee = calc_fees(fills) if fills else 0.0
+                    if fills and shares + 1e-9 >= book["minOrderSize"] and gross + fee <= cash + 1e-9:
+                        cash -= gross + fee
+                        fees_paid += fee
+                        position = {
+                            "market_id": obs["market"]["id"],
+                            "outcome": pending["outcome"],
+                            "shares": round(shares, 6),
+                            "buy_gross_usd": round(gross, 5),
+                            "buy_fees_usd": round(fee, 5),
+                            "sell_gross_usd": 0.0,
+                            "sell_fees_usd": 0.0,
+                        }
+                    else:
+                        rejected_buys += 1
+                else:
+                    remaining = position["shares"]  # type: ignore[index]
                     fills = []
-                    for p, sz in bids:
-                        take = min(rem, sz)
-                        fills.append((p, take))
-                        rem -= take
-                        if rem <= 1e-6:
+                    for price, size in book["bids"]:
+                        take = min(remaining, size)
+                        fills.append((price, take))
+                        remaining -= take
+                        if remaining <= 1e-9:
                             break
-
                     if fills:
-                        sold_shares = sum(s for _, s in fills)
-                        sell_gross = sum(p * s for p, s in fills)
-                        sell_fees = calc_fees(fills)
-                        cash += (sell_gross - sell_fees)
-
-                        # If full exit:
-                        if rem <= 1e-6:
-                            cycle_volume = position["buy_gross_usd"] + sell_gross
-                            volume += cycle_volume
-                            completed_cycles += 1
+                        gross = sum(p * s for p, s in fills)
+                        fee = calc_fees(fills)
+                        cash += gross - fee
+                        fees_paid += fee
+                        position["sell_gross_usd"] = round(position["sell_gross_usd"] + gross, 5)  # type: ignore[index]
+                        position["sell_fees_usd"] = round(position["sell_fees_usd"] + fee, 5)  # type: ignore[index]
+                        position["shares"] = round(remaining, 6)  # type: ignore[index]
+                        if remaining <= 1e-9:
+                            volume += position["buy_gross_usd"] + position["sell_gross_usd"]  # type: ignore[index]
+                            cycles += 1
                             position = None
-
-                            # Check qualification crossing
-                            if volume >= 1000.0 and not qualified_at_crossing:
-                                qualified_at_crossing = True
+                            if volume >= TARGET_VOLUME:
+                                qualified = True
                                 cash_at_crossing = cash
-                                crossing_market_idx = m_idx
+                                crossing_market = m_idx
+                pending = None
+                if qualified:
+                    break
 
-                pending_order = None
+            equity = cash + ((position["buy_gross_usd"] + position["buy_fees_usd"]) if position else 0.0)
+            peak = max(peak, equity)
+            max_drawdown = max(max_drawdown, peak - equity)
 
-            # Track peak and drawdown
-            est_equity = cash + (position["buy_gross_usd"] if position else 0.0)
-            if est_equity > peak_cash:
-                peak_cash = est_equity
-            dd = peak_cash - est_equity
-            if dd > max_drawdown:
-                max_drawdown = dd
+            if pending is not None:
+                continue  # the evaluator does not ask while an action is pending
 
-            # Construct input observation for bot
-            bot_input = dict(obs)
-            bot_input["account"] = {
-                "cashUsd": round(cash, 4),
-                "eligibleVolumeUsd": round(volume, 4),
-                "completedCycles": completed_cycles,
-                "position": position,
+            request = dict(obs)
+            request["account"] = {
+                "cashUsd": round(cash, 5),
+                "eligibleVolumeUsd": round(volume, 5),
+                "completedCycles": cycles,
+                "position": dict(position) if position else None,
             }
+            try:
+                decision = bot.decide(request)
+            except Exception:  # noqa: BLE001 - an HTTP 400 in the real server
+                decision_errors += 1
+                decision = {"action": "HOLD"}
 
-            # If inside final 15 seconds, new BUYs are blocked by evaluator
-            decision = bot.decide(bot_input)
+            action = decision.get("action") if isinstance(decision, dict) else None
+            if action == "BUY" and position is None:
+                if obs["market"]["secondsToClose"] > ENTRY_BLOCK_S and decision.get("outcome") in ("YES", "NO"):
+                    pending = {"action": "BUY", "outcome": decision["outcome"],
+                               "maxCashUsd": decision.get("maxCashUsd", 0.0), "at": obs["timestamp"]}
+                else:
+                    rejected_buys += 1
+            elif action == "SELL" and position is not None:
+                pending = {"action": "SELL", "at": obs["timestamp"]}
 
-            if decision.get("action") == "BUY":
-                if obs["market"]["secondsToClose"] > 15.0 and position is None and cash >= 2.0:
-                    pending_order = decision
-            elif decision.get("action") == "SELL":
-                if position is not None:
-                    pending_order = decision
-
-        # End of market: if position is still open, it expires (settlement = $0 volume)
+        if qualified:
+            break
+        if pending is not None and pending["action"] == "BUY":
+            rejected_buys += 1
+        pending = None
         if position is not None:
-            # Position expired without exit: $0 volume added!
-            # Outcome settlement:
-            # if outcome won, cash += shares * 1.0, else 0
-            # but volume adds ZERO!
+            won = yes_wins if position["outcome"] == "YES" else not yes_wins
+            cash += position["shares"] if won else 0.0
+            settled_without_exit += 1
             position = None
 
-    is_flat = position is None and pending_order is None
     return {
         "volume": round(volume, 2),
         "endingCash": round(cash, 4),
-        "completedCycles": completed_cycles,
+        "fees": round(fees_paid, 4),
+        "grossPnl": round(cash - STARTING_CASH + fees_paid, 4),
+        "completedCycles": cycles,
         "maxDrawdown": round(max_drawdown, 4),
-        "qualified": qualified_at_crossing,
-        "cashAtCrossing": round(cash_at_crossing, 4) if qualified_at_crossing else 0.0,
-        "crossingMarket": crossing_market_idx if qualified_at_crossing else None,
-        "isFlat": is_flat,
+        "qualified": qualified,
+        "cashAtCrossing": round(cash_at_crossing, 4) if qualified else None,
+        "crossingMarket": crossing_market,
+        "settledWithoutExit": settled_without_exit,
+        "rejectedBuys": rejected_buys,
+        "decisionErrors": decision_errors,
     }
 
 
+def _load(spec: str, extra_path: str | None) -> Any:
+    if extra_path and extra_path not in sys.path:
+        sys.path.insert(0, extra_path)
+    module_name, class_name = spec.split(":")
+    return getattr(importlib.import_module(module_name), class_name)()
+
+
+def _job(args: tuple[str, int, SimConfig, str | None]) -> dict[str, Any]:
+    spec, seed, cfg, extra_path = args
+    return run_evaluation(_load(spec, extra_path), seed=seed, cfg=cfg)
+
+
+def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
+    crossing = [r["cashAtCrossing"] for r in results if r["qualified"]]
+    med = statistics.median
+    return {
+        "runs": len(results),
+        "qualified": len(crossing),
+        "volumeMedian": med(r["volume"] for r in results),
+        "volumeMin": min(r["volume"] for r in results),
+        "volumeMax": max(r["volume"] for r in results),
+        "cyclesMedian": med(r["completedCycles"] for r in results),
+        "endingCashMedian": med(r["endingCash"] for r in results),
+        "crossingCashMedian": med(crossing) if crossing else None,
+        "crossingCashMin": min(crossing) if crossing else None,
+        "feePctOfVolume": 100.0 * sum(r["fees"] for r in results) / max(sum(r["volume"] for r in results), 1e-9),
+        "grossPer100Volume": 100.0 * sum(r["grossPnl"] for r in results) / max(sum(r["volume"] for r in results), 1e-9),
+        "netPer100Volume": 100.0 * sum(r["endingCash"] - STARTING_CASH for r in results) / max(sum(r["volume"] for r in results), 1e-9),
+        "settledWithoutExit": sum(r["settledWithoutExit"] for r in results),
+        "rejectedBuys": sum(r["rejectedBuys"] for r in results),
+        "decisionErrors": sum(r["decisionErrors"] for r in results),
+    }
+
+
+SCENARIOS: dict[str, SimConfig] = {
+    "fair book (no edge)": SimConfig(),
+    "book lags BTC by 0.5 s": SimConfig(book_lag_s=0.5),
+    "book lags BTC by 1.0 s": SimConfig(book_lag_s=1.0),
+    "book lags BTC by 2.0 s": SimConfig(book_lag_s=2.0),
+    "book lags BTC by 3.0 s": SimConfig(book_lag_s=3.0),
+    "lag 2.0 s, 27% markets no reference": SimConfig(book_lag_s=2.0, p_missing_reference=0.27),
+    "lag 2.0 s, 27% markets null target": SimConfig(book_lag_s=2.0, p_missing_reference=0.27, missing_as="null_target"),
+    "lag 2.0 s, +2c spread": SimConfig(book_lag_s=2.0, extra_spread_cents=2.0),
+    "lag 2.0 s, calls 5x faster": SimConfig(book_lag_s=2.0, call_interval_scale=0.2),
+    "lag 2.0 s, calls 3x slower": SimConfig(book_lag_s=2.0, call_interval_scale=3.0),
+    "legacy trend generator (optimistic)": SimConfig(legacy_trend=True, window_s=120.0),
+}
+
+
+def run_table(specs: list[str], scenarios: dict[str, SimConfig], seeds: list[int],
+              extra_path: str | None = None, processes: int | None = None) -> None:
+    header = (f"{'bot':28} {'scenario':38} {'qual':>7} {'vol med':>8} {'vol max':>8} {'cyc':>5} "
+              f"{'cash med':>8} {'x-cash med':>10} {'fee%':>5} {'gross%':>7} {'net%':>6} {'unsold':>6} {'rej':>5} {'err':>6}")
+    print(header)
+    with Pool(processes) as pool:
+        for spec in specs:
+            for name, cfg in scenarios.items():
+                s = summarize(pool.map(_job, [(spec, seed, cfg, extra_path) for seed in seeds]))
+                xc = f"{s['crossingCashMedian']:.2f}" if s["crossingCashMedian"] is not None else "n/a"
+                print(f"{spec.split(':')[0][:28]:28} {name[:38]:38} {s['qualified']:>3}/{s['runs']:<3} {s['volumeMedian']:>8.1f} "
+                      f"{s['volumeMax']:>8.1f} {s['cyclesMedian']:>5.0f} {s['endingCashMedian']:>8.2f} {xc:>10} "
+                      f"{s['feePctOfVolume']:>5.2f} {s['grossPer100Volume']:>7.2f} {s['netPer100Volume']:>6.2f} "
+                      f"{s['settledWithoutExit']:>6} {s['rejectedBuys']:>5} {s['decisionErrors']:>6}", flush=True)
+
+
 if __name__ == "__main__":
-    import importlib
-    house_mod = importlib.import_module("yeno-house-bot-v1")
-    apex_mod = importlib.import_module("yeno_apex_bot")
-
-    print("=" * 60)
-    print("BENCHMARK COMPARISON: HOUSE BOT vs APEX BOT")
-    print("=" * 60)
-
-    seeds = [42, 101, 777, 999, 1234, 5555, 8888, 4321, 9999, 2026]
-
-    print("\n--- Running Championship ApexBot across 10 distinct 24h market paths ---")
-    apex_results = []
-    qual_cnt = 0
-    for s in seeds:
-        res = run_evaluation(lambda: apex_mod.ApexBot(), seed=s)
-        apex_results.append(res)
-        if res['qualified']: qual_cnt += 1
-        print(f"Seed {s:<5}: Volume=${res['volume']:<8.2f} EndingCash=${res['endingCash']:<7.4f} Qualified={str(res['qualified']):<5} CashCrossing=${res['cashAtCrossing']:<7.4f} Cycles={res['completedCycles']:<3} Flat={res['isFlat']}")
-    print(f"\nApexBot Qualification Summary: {qual_cnt}/{len(seeds)} qualified ({qual_cnt/len(seeds)*100:.1f}%)")
-
-    print("\n--- Running HouseBot v1 on same paths ---")
-    for s in seeds:
-        res = run_evaluation(lambda: house_mod.HouseBot(), seed=s)
-        print(f"Seed {s}: Volume=${res['volume']}, EndingCash=${res['endingCash']}, Qualified={res['qualified']}, Cycles={res['completedCycles']}, MaxDD=${res['maxDrawdown']}")
-
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--bots", nargs="+", default=["yeno_apex_bot:ApexBot", "yeno-house-bot-v1:HouseBot"])
+    parser.add_argument("--seeds", type=int, default=24)
+    parser.add_argument("--path", default=None, help="extra import path for bots outside this folder")
+    args = parser.parse_args()
+    run_table(args.bots, SCENARIOS, list(range(1, args.seeds + 1)), extra_path=args.path)

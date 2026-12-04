@@ -1,234 +1,401 @@
 #!/usr/bin/env python3
-"""YeNo Apex Bot - Elite Volume Bot Challenge Competitor.
+"""ApexBot: /decide strategy for the YeNo x Builderr Volume Bot Challenge.
 
-Built strictly against the official YeNo × Builderr API and Evaluator Contract:
-- Target: $1,000 eligible volume in 24 hours.
-- Starts with $10 simulated cash.
-- Maximum $5 cash per BUY (fee-inclusive).
-- Terminal flat finish at the qualifying crossing point.
-- Ranks #1 by Settled Cash at qualifying crossing.
+Contract (yeno-evaluator-contract.md): $10 start, $5 fee-inclusive BUY ceiling,
+$1,000 completed-cycle volume in 24 hours, one position at a time, flat at the
+first clean crossing. Ranking is cash at that crossing.
+
+Design in one paragraph. A round trip costs two fee layers on each side plus
+the spread, so a cycle only keeps cash if the price moves in its favour by more
+than that. The bot buys only when the BTC reference says a side is worth more
+than its ask by at least the round-trip fees plus a margin, and only when a BTC
+move in the last few seconds explains that difference (a quote that has not yet
+caught up, rather than a disagreement about volatility). Fair value is a normal
+model of the BTC gap and time left, with volatility read back from the book
+itself. It sells when the bid has caught up, after a short maximum hold, on a
+per-share stop, and always before the close. The required margin rises
+automatically while completed cycles are losing money.
+
+Input handling: any missing, null, stale, provisional or malformed field makes
+the bot more conservative; no input raises out of `decide`. Without a usable
+BTC reference the bot does not open positions.
 """
 
 from __future__ import annotations
 
 import json
 import math
-from collections import deque
+from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from statistics import NormalDist, median
 from typing import Any
 
-# --- Calibrated Championship Constants ---
-MAX_BUY_CASH_USD = 4.88
-CASH_SAFETY_BUFFER_USD = 0.02
+# --- Sizing -----------------------------------------------------------------
+BUY_CEILING_MARGIN_USD = 0.02       # stay this far under the evaluator ceiling
+CASH_BUFFER_USD = 0.02
+DEFAULT_MIN_ORDER_SIZE = 5.0
+TICK = 0.01
 
-ENTRY_MAX_SECONDS_TO_CLOSE = 112.0
-ENTRY_MIN_SECONDS_TO_CLOSE = 25.0
-HARVEST_SECONDS_TO_CLOSE = 18.0
+# --- Entry ------------------------------------------------------------------
+ENTRY_MAX_SECONDS = 285.0
+ENTRY_MIN_SECONDS = 22.0
+MIN_ASK = 0.25
+MAX_ASK = 0.94
+MAX_SPREAD = 0.03
+EDGE_MARGIN = 0.015                 # required fair-minus-ask beyond round-trip fees, per share
+MOVE_SHARE_OF_EDGE = 0.5            # part of the required edge a recent BTC move must explain
+MOVE_LOOKBACK_SECONDS = 4.0
+MOVE_MIN_SPAN_SECONDS = 1.5
+MAX_HISTORY_GAP_SECONDS = 12.0
+MAX_FILLS_PER_MARKET = 8
+MAX_BUY_ATTEMPTS_PER_MARKET = 16
+BUY_RETRY_COOLDOWN_SECONDS = 1.0
 
-BASE_MIN_ASK_PRICE = 0.68
-BASE_MAX_ASK_PRICE = 0.93
-MAX_SPREAD_USD = 0.025
+# --- Adaptive margin ----------------------------------------------------------
+LOSS_EWMA_ALPHA = 0.25              # weight of the newest completed cycle
+SLIPPAGE_EWMA_ALPHA = 0.35          # weight of the newest fill
+LOSS_PENALTY_MULTIPLIER = 2.0       # required edge added per unit of recent loss per share
+DRAWDOWN_PENALTY_PER_USD = 0.03     # required edge added per dollar below the first cash balance seen
+MAX_PENALTY = 0.30                  # per share, all penalty terms together
+PENALTY_DECAY_PER_MARKET = 0.97     # lets the bot test the market again after a quiet spell
 
-TARGET_PROFIT_PER_SHARE_USD = 0.035
-MIN_PROFIT_FLOOR_USD = 0.09
-MAX_STOP_LOSS_PER_SHARE_USD = 0.20
-MAX_GAP_GIVEBACK_USD = 16.0
+# --- Exit -------------------------------------------------------------------
+HARVEST_SECONDS = 18.0              # always sell at or below this time to close
+MAX_BID = 0.99                      # nothing better is available; sell
+CAUGHT_UP_EDGE = 0.02               # sell once fair-minus-bid is this small
+MAX_HOLD_SECONDS = 6.0
+STOP_LOSS_PER_SHARE_USD = 0.10
 
-MAX_CYCLES_PER_MARKET = 2
+# --- Reference data ---------------------------------------------------------
+MAX_REFERENCE_AGE_SECONDS = 1.5
+PRIOR_VOL_FRACTION = 8.8e-5         # BTC move per sqrt(second) as a fraction of price (~49% annualised)
+VOL_CAP_VS_PRIOR = 4.0
+VOL_FLOOR_VS_PRIOR = 0.25
+IMPLIED_MIN_ABS_Z = 0.35            # ignore near-even quotes when reading volatility from the book
+IMPLIED_MIN_MARKET_SAMPLES = 6
+IMPLIED_MIN_GLOBAL_SAMPLES = 20
+
+DEFAULT_TARGET_VOLUME_USD = 1000.0
+MAX_TRACKED_MARKETS = 8
+_NORMAL = NormalDist()
 
 
-def _buy_fee_mult(price: float) -> float:
-    """YeNo 1% overlay + Polymarket dynamic crypto taker fee on entry."""
-    return 1.01 + 0.07 * (1.0 - price)
+def _num(value: Any) -> float | None:
+    """Finite float or None. Booleans, nulls and non-numeric values give None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
 
 
-def _sell_fee_mult(price: float) -> float:
-    """YeNo 1% overlay + Polymarket dynamic crypto taker fee on exit."""
-    return 1.0 - (0.01 + 0.07 * (1.0 - price))
+def _levels(rows: Any, *, descending: bool) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for row in rows if isinstance(rows, (list, tuple)) else []:
+        try:
+            price, size = _num(row[0]), _num(row[1])
+        except (IndexError, KeyError, TypeError):
+            continue
+        if price is not None and size is not None and 0.0 < price < 1.0 and size > 0.0:
+            out.append((price, size))
+    return sorted(out, reverse=descending)
+
+
+def _buy_unit_cost(price: float) -> float:
+    """Cash per share for a BUY at `price`, both fee layers included."""
+    return price * (1.01 + 0.07 * (1.0 - price))
+
+
+def _sell_unit_net(price: float) -> float:
+    """Cash per share received for a SELL at `price`, both fee layers deducted."""
+    return price * (0.99 - 0.07 * (1.0 - price))
+
+
+def _round_trip_fees(price: float) -> float:
+    """Both fee layers on a buy and a sell at `price`, per share."""
+    return 2.0 * price * (0.01 + 0.07 * (1.0 - price))
+
+
+def _phi(z: float) -> float:
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+class _MarketState:
+    __slots__ = ("gaps", "implied", "fills", "attempts", "last_attempt_seconds", "position_open",
+                 "entry_seconds", "entry_shares", "cash_before_entry", "attempt_ask")
+
+    def __init__(self) -> None:
+        self.gaps: deque[tuple[float, float]] = deque(maxlen=4000)  # (secondsToClose, btc - target)
+        self.implied: deque[float] = deque(maxlen=120)              # book-implied volatility samples
+        self.fills = 0
+        self.attempts = 0
+        self.last_attempt_seconds: float | None = None
+        self.position_open = False
+        self.entry_seconds = 0.0
+        self.entry_shares = 0.0
+        self.cash_before_entry: float | None = None
+        self.attempt_ask: float | None = None
 
 
 class ApexBot:
     def __init__(self) -> None:
-        self.last_market_id: str | None = None
-        self.btc_history: deque[tuple[float, float]] = deque(maxlen=10)
-        self.market_flips: int = 0
-        self.market_entries: int = 0
-        self.loss_in_market: bool = False
-        self.peak_gap_in_trade: float = 0.0
+        self.markets: OrderedDict[str, _MarketState] = OrderedDict()
+        self.implied: deque[float] = deque(maxlen=400)
+        self.loss_per_share = 0.0  # EWMA of net loss per share on completed cycles (negative = winning)
+        self.slippage = 0.0        # EWMA of fill price minus the ask seen when deciding
+        self.start_cash: float | None = None  # first flat cash balance seen by this process
 
-    def _reset_market(self, market_id: str) -> None:
-        self.last_market_id = market_id
-        self.btc_history.clear()
-        self.market_flips = 0
-        self.market_entries = 0
-        self.loss_in_market = False
-        self.peak_gap_in_trade = 0.0
+    # ------------------------------------------------------------------ public
+    def decide(self, observation: Any) -> dict[str, Any]:
+        try:
+            return self._decide(observation)
+        except Exception:  # noqa: BLE001 - never answer with an error
+            return self._fallback(observation)
 
-    def decide(self, obs: dict[str, Any]) -> dict[str, Any]:
-        market = obs.get("market", {})
-        account = obs.get("account", {})
-        books = obs.get("books", {})
-        reference = obs.get("reference")
+    @staticmethod
+    def _fallback(observation: Any) -> dict[str, Any]:
+        """Used only if `_decide` raised: close any position, otherwise do nothing."""
+        try:
+            if observation["account"]["position"] is not None:
+                return {"action": "SELL"}
+        except Exception:  # noqa: BLE001
+            pass
+        return {"action": "HOLD"}
 
-        market_id = str(market.get("id", ""))
-        seconds = float(market.get("secondsToClose", 0.0))
-        cash_usd = float(account.get("cashUsd", 0.0))
-        volume_usd = float(account.get("eligibleVolumeUsd", 0.0))
+    # ---------------------------------------------------------------- internals
+    def _state(self, market_id: str) -> _MarketState:
+        state = self.markets.get(market_id)
+        if state is None:
+            state = self.markets[market_id] = _MarketState()
+            self.loss_per_share *= PENALTY_DECAY_PER_MARKET
+            self.slippage *= PENALTY_DECAY_PER_MARKET
+            while len(self.markets) > MAX_TRACKED_MARKETS:
+                self.markets.popitem(last=False)
+        return state
+
+    @staticmethod
+    def _read_reference(observation: dict[str, Any]) -> tuple[bool, float, float]:
+        """Return (usable, btc_mid, gap). Unusable: absent, null, provisional, stale or future-stamped."""
+        reference = observation.get("reference")
+        if not isinstance(reference, dict):
+            return False, 0.0, 0.0
+        btc_mid = _num(reference.get("btcMidUsd"))
+        target = _num(reference.get("openingTargetUsd"))
+        if btc_mid is None or target is None or btc_mid <= 0.0 or target <= 0.0:
+            return False, 0.0, 0.0
+        if reference.get("targetProvisional", True) is not False:
+            return False, 0.0, 0.0
+        now = _num(observation.get("timestamp"))
+        if now is not None:
+            observed_at = _num(reference.get("observedAt"))
+            target_at = _num(reference.get("targetObservedAt"))
+            if observed_at is None or now - observed_at > MAX_REFERENCE_AGE_SECONDS or observed_at > now + 1e-6:
+                return False, 0.0, 0.0
+            if target_at is not None and target_at > now + 1e-6:
+                return False, 0.0, 0.0
+        return True, btc_mid, btc_mid - target
+
+    def _volatility(self, state: _MarketState, btc_mid: float) -> float | None:
+        """Book-implied BTC volatility in USD per sqrt(second); None until enough quotes were seen."""
+        if len(state.implied) >= IMPLIED_MIN_MARKET_SAMPLES:
+            vol = median(state.implied)
+        elif len(self.implied) >= IMPLIED_MIN_GLOBAL_SAMPLES:
+            vol = median(self.implied)
+        else:
+            return None
+        prior = PRIOR_VOL_FRACTION * btc_mid
+        return min(max(vol, prior * VOL_FLOOR_VS_PRIOR), prior * VOL_CAP_VS_PRIOR)
+
+    def _record_implied(self, state: _MarketState, seconds: float, gap: float, yes_book: Any) -> None:
+        bids, asks, _ = yes_book
+        if not bids or not asks or seconds < 5.0:
+            return
+        mid = 0.5 * (bids[0][0] + asks[0][0])
+        if not 0.05 < mid < 0.95:
+            return
+        z = _NORMAL.inv_cdf(mid)
+        if abs(z) < IMPLIED_MIN_ABS_Z or z * gap <= 0.0:
+            return
+        sample = gap / (z * math.sqrt(seconds))
+        state.implied.append(sample)
+        self.implied.append(sample)
+
+    def _decide(self, observation: Any) -> dict[str, Any]:
+        if not isinstance(observation, dict):
+            return {"action": "HOLD"}
+        market = observation.get("market") if isinstance(observation.get("market"), dict) else {}
+        account = observation.get("account") if isinstance(observation.get("account"), dict) else {}
+        books = observation.get("books") if isinstance(observation.get("books"), dict) else {}
+        rules = observation.get("rules") if isinstance(observation.get("rules"), dict) else {}
+
         position = account.get("position")
+        if not isinstance(position, dict):
+            position = None
+        seconds = _num(market.get("secondsToClose"))
+        if seconds is None:
+            return {"action": "SELL"} if position is not None else {"action": "HOLD"}
 
-        # 1. Permanent Qualification Lock: Once >= $1,000 and flat, lock cash forever
-        if volume_usd >= 1000.0 and position is None:
-            return {"action": "HOLD"}
+        cash = _num(account.get("cashUsd"))
+        target_volume = _num(rules.get("targetVolumeUsd")) or DEFAULT_TARGET_VOLUME_USD
+        volume = _num(account.get("eligibleVolumeUsd")) or 0.0
 
-        # 2. Track per-market state & strike flips
-        if market_id != self.last_market_id:
-            self._reset_market(market_id)
+        state = self._state(str(market.get("id", "")))
+        side_books: dict[str, tuple[list[tuple[float, float]], list[tuple[float, float]], float]] = {}
+        for side in ("YES", "NO"):
+            raw = books.get(side) if isinstance(books.get(side), dict) else {}
+            min_size = _num(raw.get("minOrderSize"))
+            side_books[side] = (
+                _levels(raw.get("bids"), descending=True),
+                _levels(raw.get("asks"), descending=False),
+                min_size if min_size is not None and min_size > 0 else DEFAULT_MIN_ORDER_SIZE,
+            )
 
-        if not isinstance(reference, dict) or reference.get("targetProvisional", False):
-            if position is not None and seconds <= HARVEST_SECONDS_TO_CLOSE:
-                return {"action": "SELL"}
-            return {"action": "HOLD"}
+        usable, btc_mid, gap = self._read_reference(observation)
+        vol: float | None = None
+        if usable:
+            state.gaps.append((seconds, gap))
+            self._record_implied(state, seconds, gap, side_books["YES"])
+            vol = self._volatility(state, btc_mid)
 
-        btc_mid = float(reference.get("btcMidUsd", 0.0))
-        target_usd = float(reference.get("openingTargetUsd", 0.0))
-        current_gap = btc_mid - target_usd
-
-        if self.btc_history:
-            prev_gap = self.btc_history[-1][1] - target_usd
-            if (prev_gap > 2.0 and current_gap < -2.0) or (prev_gap < -2.0 and current_gap > 2.0):
-                self.market_flips += 1
-        self.btc_history.append((seconds, btc_mid))
-
-        # 3. Position Exit Engine (Scalp TP + Gap Invalidation + Volatility Ceiling + Maturity Harvest)
         if position is not None:
-            side = str(position.get("outcome", "YES"))
-            shares = float(position.get("shares", 0.0))
-            paid_usd = float(position.get("buy_gross_usd", 0.0)) + float(position.get("buy_fees_usd", 0.0))
+            if not state.position_open:
+                state.position_open = True
+                state.fills += 1
+                state.entry_seconds = seconds
+                state.entry_shares = _num(position.get("shares")) or 0.0
+                buy_gross = _num(position.get("buy_gross_usd"))
+                if buy_gross and state.entry_shares > 0.0 and state.attempt_ask is not None:
+                    slip = buy_gross / state.entry_shares - state.attempt_ask
+                    self.slippage += SLIPPAGE_EWMA_ALPHA * (slip - self.slippage)
+            return self._manage(position, state, seconds, usable, gap, vol, side_books)
 
-            bids = books.get(side, {}).get("bids", [])
-            if not bids:
-                return {"action": "SELL"} if seconds <= HARVEST_SECONDS_TO_CLOSE else {"action": "HOLD"}
+        if state.position_open:  # a cycle just completed: learn from its result
+            state.position_open = False
+            if cash is not None and state.cash_before_entry is not None and state.entry_shares > 0.0:
+                loss = (state.cash_before_entry - cash) / state.entry_shares
+                self.loss_per_share += LOSS_EWMA_ALPHA * (loss - self.loss_per_share)
+            state.cash_before_entry = None
 
-            best_bid = float(bids[0][0])
-            net_proceeds = shares * best_bid * _sell_fee_mult(best_bid)
-            net_pnl = net_proceeds - paid_usd
-
-            favorable_gap = current_gap if side == "YES" else -current_gap
-            if favorable_gap > self.peak_gap_in_trade:
-                self.peak_gap_in_trade = favorable_gap
-
-            # Exit A: Scalp Take-Profit (Net of all taker fees and spreads)
-            req_profit = max(TARGET_PROFIT_PER_SHARE_USD * shares, MIN_PROFIT_FLOOR_USD)
-            if net_pnl >= req_profit:
-                return {"action": "SELL"}
-
-            # Exit B: Early BTC Giveback Exit (Detect reversal in spot BTC before order book crashes)
-            if self.peak_gap_in_trade >= 20.0 and (self.peak_gap_in_trade - favorable_gap) >= MAX_GAP_GIVEBACK_USD:
-                self.loss_in_market = True
-                return {"action": "SELL"}
-
-            # Exit C: Thesis Invalidation (Spot BTC crossed the strike)
-            if (side == "YES" and current_gap < -3.0) or (side == "NO" and current_gap > 3.0):
-                self.loss_in_market = True
-                return {"action": "SELL"}
-
-            # Exit D: Hard Stop-Loss Ceiling (-20c per share, caps drawdown without false alarms)
-            if net_pnl <= -MAX_STOP_LOSS_PER_SHARE_USD * shares:
-                self.loss_in_market = True
-                return {"action": "SELL"}
-
-            # Exit E: Maturity Harvest before the 15-second freeze
-            if seconds <= HARVEST_SECONDS_TO_CLOSE:
-                if net_pnl < 0:
-                    self.loss_in_market = True
-                return {"action": "SELL"}
-
+        if cash is not None and self.start_cash is None:
+            self.start_cash = cash
+        if volume >= target_volume or cash is None or not usable or vol is None:
             return {"action": "HOLD"}
+        return self._enter(cash, rules, state, seconds, gap, vol, side_books)
 
-        # 4. Entry Engine
-        if not (ENTRY_MIN_SECONDS_TO_CLOSE <= seconds <= ENTRY_MAX_SECONDS_TO_CLOSE):
-            return {"action": "HOLD"}
+    # ------------------------------------------------------------------- exits
+    def _manage(self, position: dict[str, Any], state: _MarketState, seconds: float, usable: bool,
+                gap: float, vol: float | None, side_books: dict[str, Any]) -> dict[str, Any]:
+        sell = {"action": "SELL"}
+        side = str(position.get("outcome", ""))
+        shares = _num(position.get("shares")) or 0.0
+        if side not in side_books or shares <= 0.0:
+            return sell
+        bids = side_books[side][0]
+        if seconds <= HARVEST_SECONDS:
+            return sell
+        if not bids:
+            return {"action": "HOLD"}  # nothing to sell into yet
+        best_bid = bids[0][0]
+        if best_bid >= MAX_BID - 1e-9:
+            return sell
+        if (_num(position.get("sell_gross_usd")) or 0.0) > 0.0:
+            return sell  # an exit is already partly filled: finish it
+        if state.entry_seconds - seconds >= MAX_HOLD_SECONDS:
+            return sell
+        if not usable or vol is None:
+            return sell  # no information left to justify holding
 
-        if self.loss_in_market or self.market_entries >= MAX_CYCLES_PER_MARKET or self.market_flips >= 2:
-            return {"action": "HOLD"}
+        remaining = shares
+        proceeds = 0.0
+        for price, size in bids:
+            take = min(remaining, size)
+            proceeds += take * _sell_unit_net(price)
+            remaining -= take
+            if remaining <= 1e-9:
+                break
+        if remaining > 1e-9:
+            proceeds += remaining * _sell_unit_net(bids[-1][0])
+        paid = (_num(position.get("buy_gross_usd")) or 0.0) + (_num(position.get("buy_fees_usd")) or 0.0)
+        if proceeds - paid <= -STOP_LOSS_PER_SHARE_USD * shares:
+            return sell
 
-        # Dynamic Gap Requirement: Scale gap requirement with capital availability
-        rem_vol = max(0.0, 1000.0 - volume_usd)
-        if rem_vol < 25.0 or cash_usd < 3.60:
-            min_gap_req = 14.0
-        else:
-            min_gap_req = 24.0
+        favourable = gap if side == "YES" else -gap
+        fair = _phi(favourable / (vol * math.sqrt(max(seconds, 1.0))))
+        if fair - best_bid <= CAUGHT_UP_EDGE:
+            return sell
+        return {"action": "HOLD"}
 
-        if abs(current_gap) < min_gap_req:
-            return {"action": "HOLD"}
+    # ----------------------------------------------------------------- entries
+    def _enter(self, cash: float, rules: dict[str, Any], state: _MarketState, seconds: float,
+               gap: float, vol: float, side_books: dict[str, Any]) -> dict[str, Any]:
+        hold = {"action": "HOLD"}
+        if not (ENTRY_MIN_SECONDS <= seconds <= ENTRY_MAX_SECONDS):
+            return hold
+        if state.fills >= MAX_FILLS_PER_MARKET or state.attempts >= MAX_BUY_ATTEMPTS_PER_MARKET:
+            return hold
+        if state.last_attempt_seconds is not None and state.last_attempt_seconds - seconds < BUY_RETRY_COOLDOWN_SECONDS:
+            return hold
 
-        # Momentum filter: Confirm spot BTC isn't reversing against the strike
-        if len(self.btc_history) >= 4:
-            s_old, btc_old = self.btc_history[0]
-            s_new, btc_new = self.btc_history[-1]
-            dt = s_old - s_new
-            if dt > 1.5:
-                slope = (btc_new - btc_old) / dt
-            else:
-                return {"action": "HOLD"}
-        else:
-            return {"action": "HOLD"}
+        # BTC move over the last few seconds: measured from the oldest sample inside the
+        # lookback, or from the one just before it when calls are sparse.
+        past: tuple[float, float] | None = None
+        for row in state.gaps:
+            age = row[0] - seconds
+            if age > MAX_HISTORY_GAP_SECONDS:
+                continue
+            if age > MOVE_LOOKBACK_SECONDS:
+                past = row
+                continue
+            if age >= MOVE_MIN_SPAN_SECONDS:
+                past = row
+            break
+        if past is None:
+            return hold
+        move = gap - past[1]
+        if move == 0.0:
+            return hold
+        side = "YES" if move > 0 else "NO"
 
-        side = "YES" if current_gap > 0 else "NO"
-        if side == "YES" and slope < -0.2:
-            return {"action": "HOLD"}
-        if side == "NO" and slope > 0.2:
-            return {"action": "HOLD"}
+        bids, asks, min_size = side_books[side]
+        if not bids or not asks:
+            return hold
+        best_bid, best_ask = bids[0][0], asks[0][0]
+        if not (MIN_ASK - 1e-9 <= best_ask <= MAX_ASK + 1e-9) or best_ask - best_bid > MAX_SPREAD + 1e-9:
+            return hold
 
-        side_book = books.get(side, {})
-        asks = side_book.get("asks", [])
-        bids = side_book.get("bids", [])
-        if not asks or not bids:
-            return {"action": "HOLD"}
+        sigma = vol * math.sqrt(max(seconds, 1.0))
+        favourable = gap if side == "YES" else -gap
+        fair = _phi(favourable / sigma)
+        penalty = min(LOSS_PENALTY_MULTIPLIER * max(self.loss_per_share, 0.0) + max(self.slippage, 0.0)
+                      + DRAWDOWN_PENALTY_PER_USD * max((self.start_cash or cash) - cash, 0.0), MAX_PENALTY)
+        required = _round_trip_fees(best_ask) + EDGE_MARGIN + penalty
+        if fair - best_ask < required:
+            return hold
+        mid = 0.5 * (best_bid + best_ask)
+        density = math.exp(-0.5 * _NORMAL.inv_cdf(mid) ** 2) / math.sqrt(2.0 * math.pi)
+        if density * abs(move) / sigma < MOVE_SHARE_OF_EDGE * required:
+            return hold
 
-        best_ask = float(asks[0][0])
-        best_bid = float(bids[0][0])
-        spread = best_ask - best_bid
-        min_order_size = float(side_book.get("minOrderSize", 5.0))
+        ceiling = min(_num(rules.get("maximumBuyCashUsd")) or 5.0, 5.0)
+        spendable = min(ceiling - BUY_CEILING_MARGIN_USD, cash - CASH_BUFFER_USD)
+        unit = _buy_unit_cost(min(best_ask + TICK, 0.99))
+        need = min_size * unit + 0.01
+        ask_depth = sum(size for price, size in asks if price <= best_ask + TICK + 1e-9)
+        bid_depth = sum(size for price, size in bids if price >= best_bid - 2 * TICK - 1e-9)
+        if ask_depth < min_size or bid_depth < min_size:
+            return hold
+        max_cash = min(spendable, min(ask_depth, bid_depth) * unit)
+        max_cash = math.floor(max_cash * 100.0 + 1e-9) / 100.0
+        if max_cash < need:
+            return hold
 
-        if spread > MAX_SPREAD_USD:
-            return {"action": "HOLD"}
-
-        # 5. Dynamic Affordability & Endgame Snipe Sizing
-        spendable_cash = min(MAX_BUY_CASH_USD, cash_usd - CASH_SAFETY_BUFFER_USD)
-        unit_cost_with_fee = best_ask * _buy_fee_mult(best_ask)
-        min_lot_cash = min_order_size * unit_cost_with_fee + 0.03
-        if spendable_cash < min_lot_cash:
-            return {"action": "HOLD"}
-
-        # Dynamic Affordability Window ensures no freeze regardless of cash balance
-        max_affordable_ask = (spendable_cash - 0.03) / (min_order_size * 1.04)
-        effective_max = min(BASE_MAX_ASK_PRICE, max_affordable_ask)
-        effective_min = 0.35 if cash_usd < 3.20 else (0.50 if cash_usd < 3.80 else BASE_MIN_ASK_PRICE)
-
-        if not (effective_min <= best_ask <= effective_max):
-            return {"action": "HOLD"}
-
-        # Endgame snipe: risk only enough to cleanly cross $1,000
-        if rem_vol < 25.0:
-            spend_cash = min(spendable_cash, max(min_lot_cash, rem_vol * 0.56))
-        else:
-            spend_cash = spendable_cash
-
-        top2_ask_shares = sum(float(a[1]) for a in asks[:2] if float(a[0]) <= best_ask + 0.01)
-        max_liquidity_cash = top2_ask_shares * unit_cost_with_fee * 0.90
-        final_max_cash = round(min(spend_cash, max_liquidity_cash), 2)
-
-        if final_max_cash < min_lot_cash - 0.02:
-            return {"action": "HOLD"}
-
-        self.market_entries += 1
-        self.peak_gap_in_trade = current_gap if side == "YES" else -current_gap
-        return {
-            "action": "BUY",
-            "outcome": side,
-            "maxCashUsd": final_max_cash,
-        }
+        state.attempts += 1
+        state.last_attempt_seconds = seconds
+        state.cash_before_entry = cash
+        state.attempt_ask = best_ask
+        return {"action": "BUY", "outcome": side, "maxCashUsd": max_cash}
 
 
 BOT = ApexBot()
@@ -242,11 +409,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length))
-            response = BOT.decide(payload)
-            body = json.dumps(response, separators=(",", ":")).encode()
-        except Exception:
-            self.send_error(400)
-            return
+        except Exception:  # noqa: BLE001 - unreadable request: the safe answer is to do nothing
+            payload = None
+        body = json.dumps(BOT.decide(payload), separators=(",", ":")).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
